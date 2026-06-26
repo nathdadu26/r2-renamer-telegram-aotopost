@@ -1,7 +1,14 @@
 """
-Telegram Bot — Channel Poster
-Koyeb pe deploy hoga, sirf bot mode mein chalega.
-Env vars Koyeb dashboard se set honge.
+R2 Renamer + Telegram Bot — Koyeb Deployment
+=============================================
+Bot commands:
+  /start          — Posting shuru karo (image pehle chahiye)
+  /stop           — Posting band karo
+  /status         — Stats dekho
+  /image          — Naya thumbnail image set karo
+  /rename <folder>— R2 folder ko rename karke D1 mein save karo
+  /cancelrename   — Chal rahi rename process rok do
+  /help           — Commands list
 """
 
 import os
@@ -11,6 +18,8 @@ import time
 import uuid
 import random
 import logging
+import asyncio
+import threading
 import requests
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +37,7 @@ from telegram.ext import (
 )
 
 # =====================================================
-# ENV — local mein .env file, Koyeb pe env vars
+# ENV
 # =====================================================
 
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
@@ -182,7 +191,30 @@ def d1_stats():
     return rows[0] if rows else {"total": 0, "done": 0, "pending": 0}
 
 # =====================================================
-# RENAMER HELPERS (bot ke andar se bhi chalega)
+# R2 HELPERS
+# =====================================================
+
+def get_r2_files(prefix):
+    files     = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=R2_BUCKET_NAME, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            files.append({"key": key, "size": obj.get("Size", 0)})
+    return files
+
+
+def get_file_size(key):
+    try:
+        resp = s3.head_object(Bucket=R2_BUCKET_NAME, Key=key)
+        return resp.get("ContentLength", 0)
+    except Exception:
+        return 0
+
+# =====================================================
+# RENAMER HELPERS
 # =====================================================
 
 def make_slug():
@@ -213,28 +245,22 @@ def save_progress(data):
     with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
-
-def get_r2_files(prefix):
-    files     = []
-    paginator = s3.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=R2_BUCKET_NAME, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if key.endswith("/"):
-                continue
-            files.append({"key": key, "size": obj.get("Size", 0)})
-    return files
-
 # =====================================================
-# BOT STATE
+# GLOBAL STATE
 # =====================================================
 
 bot_state = {
-    "running"        : False,
-    "photo_file_id"  : None,
+    "running"        : False,   # poster on/off
+    "photo_file_id"  : None,    # thumbnail file_id
     "posted_count"   : 0,
     "failed_count"   : 0,
     "last_post_time" : None,
+}
+
+rename_state = {
+    "active"    : False,        # rename chal rahi hai?
+    "cancel"    : False,        # cancel flag
+    "thread"    : None,         # background thread
 }
 
 # =====================================================
@@ -249,6 +275,131 @@ def is_admin(update: Update) -> bool:
     return True
 
 # =====================================================
+# RENAMER — background thread mein chalega
+# =====================================================
+
+def rename_worker(folder: str, send_msg_sync):
+    """
+    Yeh function ek alag thread mein chalta hai.
+    send_msg_sync(text) — Telegram pe message bhejne ke liye callback.
+    """
+    progress  = load_progress()
+    processed = set(progress["processed"])
+
+    try:
+        send_msg_sync(f"🔍 Scanning: `{folder}`", parse_mode="Markdown")
+
+        all_files   = get_r2_files(folder)
+        total       = len(all_files)
+        video_files = [
+            f for f in all_files
+            if os.path.splitext(f["key"])[1].lower() in VIDEO_EXTENSIONS
+        ]
+        skipped_img = total - len(video_files)
+
+        send_msg_sync(
+            f"📂 *Scan Complete*\n\n"
+            f"Total files : {total}\n"
+            f"Videos      : {len(video_files)}\n"
+            f"Images skip : {skipped_img}\n\n"
+            f"Starting rename...",
+            parse_mode="Markdown"
+        )
+
+        if not video_files:
+            send_msg_sync("⚠️ Koi video file nahi mili. Rename band.")
+            rename_state["active"] = False
+            return
+
+        success = failed = duplicate = 0
+        total_v = len(video_files)
+
+        # Progress update har 50 files pe
+        REPORT_EVERY = 50
+
+        for index, file_info in enumerate(video_files, start=1):
+
+            # Cancel check
+            if rename_state["cancel"]:
+                save_progress(progress)
+                send_msg_sync(
+                    f"🛑 *Rename Cancelled*\n\n"
+                    f"Done    : {success}\n"
+                    f"Failed  : {failed}\n"
+                    f"Remaining: {total_v - index + 1}",
+                    parse_mode="Markdown"
+                )
+                rename_state["active"] = False
+                rename_state["cancel"] = False
+                return
+
+            old_key   = file_info["key"]
+            file_size = file_info["size"] or get_file_size(old_key)
+
+            if old_key in processed:
+                duplicate += 1
+                continue
+
+            try:
+                ext          = os.path.splitext(old_key)[1].lower()
+                new_filename = generate_name(ext)
+                new_key      = TARGET_FOLDER + new_filename
+
+                s3.copy_object(
+                    Bucket=R2_BUCKET_NAME,
+                    CopySource={"Bucket": R2_BUCKET_NAME, "Key": old_key},
+                    Key=new_key,
+                )
+                s3.delete_object(Bucket=R2_BUCKET_NAME, Key=old_key)
+
+                video_id   = str(uuid.uuid4())
+                slug       = make_slug()
+                created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                d1_insert(video_id, slug, new_filename, file_size, new_key, created_at)
+
+                processed.add(old_key)
+                progress["processed"] = list(processed)
+                success += 1
+
+                # Har 50 files pe progress save + Telegram update
+                if success % REPORT_EVERY == 0:
+                    save_progress(progress)
+                    send_msg_sync(
+                        f"⏳ *Progress* [{index}/{total_v}]\n\n"
+                        f"✅ Success : {success}\n"
+                        f"❌ Failed  : {failed}\n"
+                        f"⏭ Skip    : {duplicate}",
+                        parse_mode="Markdown"
+                    )
+
+            except Exception as e:
+                failed += 1
+                logger.error(f"Rename error [{old_key}]: {e}")
+                time.sleep(1)
+
+        save_progress(progress)
+
+        send_msg_sync(
+            f"✅ *Rename Complete!*\n\n"
+            f"Success : {success}\n"
+            f"Failed  : {failed}\n"
+            f"Skipped : {duplicate}\n"
+            f"Img skip: {skipped_img}\n\n"
+            f"_(Source folder delete nahi ki gayi)_",
+            parse_mode="Markdown"
+        )
+
+    except Exception as e:
+        save_progress(progress)
+        send_msg_sync(f"💥 Fatal Error: {e}")
+        logger.error(f"Rename worker fatal: {e}")
+
+    finally:
+        rename_state["active"] = False
+        rename_state["cancel"] = False
+
+# =====================================================
 # BOT HANDLERS
 # =====================================================
 
@@ -257,13 +408,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if bot_state["running"]:
-        await update.message.reply_text("⚡ Bot pehle se chal raha hai!")
+        await update.message.reply_text("⚡ Posting pehle se chal rahi hai!")
         return
 
     if not bot_state["photo_file_id"]:
         await update.message.reply_text(
-            "📸 Posting ke liye pehle ek image bhejo.\n"
-            "Woh image har post mein use hogi."
+            "📸 Pehle ek thumbnail image bhejo.\n"
+            "Woh image har channel post mein use hogi."
         )
         return
 
@@ -290,7 +441,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not bot_state["running"]:
-        await update.message.reply_text("⏹ Bot pehle se band hai.")
+        await update.message.reply_text("⏹ Posting pehle se band hai.")
         return
 
     bot_state["running"] = False
@@ -310,21 +461,24 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"D1 error: {e}")
         return
 
-    image_set = "✅ Set hai" if bot_state["photo_file_id"] else "❌ Set nahi"
-    running   = "▶️ Chal raha hai" if bot_state["running"] else "⏹ Band hai"
+    image_set    = "✅ Set hai"       if bot_state["photo_file_id"] else "❌ Set nahi"
+    posting_stat = "▶️ Chal rahi hai" if bot_state["running"]       else "⏹ Band hai"
+    rename_stat  = "🔄 Chal rahi hai" if rename_state["active"]     else "💤 Idle"
 
     await update.message.reply_text(
         f"📊 *Status*\n\n"
-        f"Bot       : {running}\n"
-        f"Image     : {image_set}\n"
-        f"Interval  : {POST_INTERVAL}s\n\n"
-        f"Total     : {stats['total']}\n"
-        f"Posted    : {stats['done']}\n"
-        f"Pending   : {stats['pending']}\n\n"
-        f"Session   :\n"
-        f"  ✅ {bot_state['posted_count']} posted\n"
-        f"  ❌ {bot_state['failed_count']} failed\n"
-        f"  🕐 Last: {bot_state['last_post_time'] or 'N/A'}",
+        f"Posting  : {posting_stat}\n"
+        f"Renamer  : {rename_stat}\n"
+        f"Image    : {image_set}\n"
+        f"Interval : {POST_INTERVAL}s\n\n"
+        f"*D1 Stats*\n"
+        f"Total    : {stats['total']}\n"
+        f"Posted   : {stats['done']}\n"
+        f"Pending  : {stats['pending']}\n\n"
+        f"*Session*\n"
+        f"✅ {bot_state['posted_count']} posted\n"
+        f"❌ {bot_state['failed_count']} failed\n"
+        f"🕐 Last  : {bot_state['last_post_time'] or 'N/A'}",
         parse_mode="Markdown",
     )
 
@@ -333,7 +487,73 @@ async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     bot_state["photo_file_id"] = None
-    await update.message.reply_text("📸 Naya image bhejo.")
+    await update.message.reply_text("📸 Naya thumbnail image bhejo.")
+
+
+async def cmd_rename(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    # Folder name argument check
+    if not context.args:
+        await update.message.reply_text(
+            "⚠️ Folder name do.\n\n"
+            "Usage: `/rename all-collections`\n"
+            "Ya trailing slash ke saath: `/rename all-collections/`",
+            parse_mode="Markdown"
+        )
+        return
+
+    if rename_state["active"]:
+        await update.message.reply_text(
+            "⚠️ Rename pehle se chal rahi hai!\n"
+            "Rokne ke liye /cancelrename karo."
+        )
+        return
+
+    folder = context.args[0].strip()
+    if not folder.endswith("/"):
+        folder += "/"
+
+    rename_state["active"] = True
+    rename_state["cancel"] = False
+
+    # Telegram async se sync bridge
+    loop = asyncio.get_event_loop()
+
+    def send_msg_sync(text, parse_mode=None):
+        """Thread-safe Telegram message sender."""
+        coro = update.message.reply_text(text, parse_mode=parse_mode)
+        asyncio.run_coroutine_threadsafe(coro, loop)
+
+    # Background thread mein rename chalao
+    t = threading.Thread(
+        target=rename_worker,
+        args=(folder, send_msg_sync),
+        daemon=True,
+    )
+    rename_state["thread"] = t
+    t.start()
+
+    await update.message.reply_text(
+        f"🚀 Rename shuru ho gayi!\n\n"
+        f"Folder: `{folder}`\n"
+        f"Har 50 files pe update milega.\n\n"
+        f"Rokne ke liye: /cancelrename",
+        parse_mode="Markdown"
+    )
+
+
+async def cmd_cancelrename(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    if not rename_state["active"]:
+        await update.message.reply_text("⚠️ Koi rename chal nahi rahi.")
+        return
+
+    rename_state["cancel"] = True
+    await update.message.reply_text("🛑 Cancel request bhej di... ruk rahi hai.")
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -341,11 +561,16 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "🤖 *Commands*\n\n"
-        "/start  — Posting shuru karo\n"
-        "/stop   — Posting band karo\n"
-        "/status — Stats dekho\n"
-        "/image  — Naya image set karo\n"
-        "/help   — Yeh message",
+        "*Posting*\n"
+        "/start              — Channel posting shuru karo\n"
+        "/stop               — Posting band karo\n"
+        "/image              — Naya thumbnail set karo\n\n"
+        "*Renamer*\n"
+        "/rename `<folder>`  — R2 folder rename + D1 save\n"
+        "/cancelrename       — Chal rahi rename rok do\n\n"
+        "*Info*\n"
+        "/status             — Full stats dekho\n"
+        "/help               — Yeh message",
         parse_mode="Markdown",
     )
 
@@ -356,9 +581,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     bot_state["photo_file_id"] = update.message.photo[-1].file_id
 
-    msg = "✅ Image save ho gayi!\n\nAb /start se posting shuru karo."
+    msg = "✅ Thumbnail save ho gayi!\n\nAb /start se posting shuru karo."
     if bot_state["running"]:
-        msg = "✅ Image update ho gayi! Agli post se naya image use hoga."
+        msg = "✅ Thumbnail update ho gayi! Agli post se naya image use hoga."
 
     await update.message.reply_text(msg)
 
@@ -379,7 +604,7 @@ async def posting_job(context: ContextTypes.DEFAULT_TYPE):
             job.schedule_removal()
         await context.bot.send_message(
             chat_id=ADMIN_ID,
-            text="✅ Saare videos post ho gaye! Bot band ho gaya.",
+            text="✅ Saare videos post ho gaye! Posting band ho gayi.",
         )
         return
 
@@ -407,7 +632,7 @@ def main():
     d1_ensure_columns()
 
     logger.info("=" * 50)
-    logger.info("  Telegram Bot Starting")
+    logger.info("  Bot + Renamer Starting")
     logger.info("=" * 50)
     logger.info(f"  Channel  : {CHANNEL_ID}")
     logger.info(f"  POST_URL : {POST_URL}")
@@ -417,14 +642,16 @@ def main():
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    app.add_handler(CommandHandler("start",  cmd_start))
-    app.add_handler(CommandHandler("stop",   cmd_stop))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("image",  cmd_image))
-    app.add_handler(CommandHandler("help",   cmd_help))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(CommandHandler("start",        cmd_start))
+    app.add_handler(CommandHandler("stop",         cmd_stop))
+    app.add_handler(CommandHandler("status",       cmd_status))
+    app.add_handler(CommandHandler("image",        cmd_image))
+    app.add_handler(CommandHandler("rename",       cmd_rename))
+    app.add_handler(CommandHandler("cancelrename", cmd_cancelrename))
+    app.add_handler(CommandHandler("help",         cmd_help))
+    app.add_handler(MessageHandler(filters.PHOTO,  handle_photo))
 
-    logger.info("Bot online hai. Telegram pe /start bhejo.")
+    logger.info("Bot online. /help bhejo.")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
