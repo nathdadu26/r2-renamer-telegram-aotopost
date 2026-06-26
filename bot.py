@@ -1,0 +1,432 @@
+"""
+Telegram Bot — Channel Poster
+Koyeb pe deploy hoga, sirf bot mode mein chalega.
+Env vars Koyeb dashboard se set honge.
+"""
+
+import os
+import sys
+import json
+import time
+import uuid
+import random
+import logging
+import requests
+from datetime import datetime, timezone
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from dotenv import load_dotenv
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    filters,
+    ContextTypes,
+)
+
+# =====================================================
+# ENV — local mein .env file, Koyeb pe env vars
+# =====================================================
+
+load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+
+
+def require_env(key):
+    val = os.getenv(key, "").strip()
+    if not val:
+        raise SystemExit(f"ERROR: '{key}' not set in environment")
+    return val
+
+
+def optional_env(key, default=""):
+    return os.getenv(key, default).strip() or default
+
+
+# =====================================================
+# CONFIG
+# =====================================================
+
+CF_ACCOUNT_ID  = require_env("CF_ACCOUNT_ID")
+R2_ACCESS_KEY  = require_env("R2_ACCESS_KEY")
+R2_SECRET_KEY  = require_env("R2_SECRET_KEY")
+R2_BUCKET_NAME = require_env("R2_BUCKET_NAME")
+D1_DATABASE_ID = require_env("D1_DATABASE_ID")
+CF_API_TOKEN   = require_env("CF_API_TOKEN")
+
+BOT_TOKEN      = require_env("TELEGRAM_BOT_TOKEN")
+CHANNEL_ID     = require_env("TELEGRAM_CHANNEL_ID")
+POST_URL       = require_env("POST_URL").rstrip("/")
+ADMIN_ID       = int(require_env("ADMIN_TELEGRAM_ID"))
+
+TARGET_FOLDER  = optional_env("TARGET_FOLDER", "Renamed/")
+PROGRESS_FILE  = optional_env("PROGRESS_FILE", "progress.json")
+POST_INTERVAL  = int(optional_env("POST_INTERVAL_SECONDS", "60"))
+
+if not TARGET_FOLDER.endswith("/"):
+    TARGET_FOLDER += "/"
+
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv",
+    ".flv", ".webm", ".m4v", ".3gp", ".ts",
+    ".mts", ".m2ts", ".mpeg", ".mpg", ".vob"
+}
+
+# =====================================================
+# LOGGING
+# =====================================================
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+# =====================================================
+# R2 CLIENT
+# =====================================================
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=f"https://{CF_ACCOUNT_ID}.r2.cloudflarestorage.com",
+    aws_access_key_id=R2_ACCESS_KEY,
+    aws_secret_access_key=R2_SECRET_KEY,
+    config=Config(signature_version="s3v4"),
+)
+
+# =====================================================
+# D1 HELPERS
+# =====================================================
+
+D1_URL = (
+    f"https://api.cloudflare.com/client/v4"
+    f"/accounts/{CF_ACCOUNT_ID}/d1/database/{D1_DATABASE_ID}/query"
+)
+
+D1_HEADERS = {
+    "Authorization": f"Bearer {CF_API_TOKEN}",
+    "Content-Type" : "application/json",
+}
+
+
+def d1_query(sql, params=None):
+    payload = {"sql": sql}
+    if params:
+        payload["params"] = params
+    resp = requests.post(D1_URL, headers=D1_HEADERS, json=payload, timeout=15)
+    data = resp.json()
+    if not data.get("success"):
+        raise Exception(f"D1 error: {data.get('errors')}")
+    return data["result"][0].get("results", [])
+
+
+def d1_insert(video_id, slug, filename, file_size, r2_key, created_at):
+    sql = (
+        "INSERT OR IGNORE INTO videos "
+        "(id, slug, filename, file_size, r2_key, created_at, posted, posted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 0, NULL)"
+    )
+    try:
+        resp = requests.post(
+            D1_URL,
+            headers=D1_HEADERS,
+            json={"sql": sql, "params": [video_id, slug, filename, file_size, r2_key, created_at]},
+            timeout=15,
+        )
+        data = resp.json()
+        if not data.get("success"):
+            logger.error(f"D1 INSERT FAILED: {data.get('errors', [])}")
+            return False
+        return True
+    except Exception as e:
+        logger.error(f"D1 REQUEST ERROR: {e}")
+        return False
+
+
+def d1_ensure_columns():
+    for sql in [
+        "ALTER TABLE videos ADD COLUMN posted    INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE videos ADD COLUMN posted_at TEXT",
+    ]:
+        try:
+            d1_query(sql)
+        except Exception:
+            pass
+
+
+def d1_get_next_unposted():
+    rows = d1_query(
+        "SELECT id, slug FROM videos "
+        "WHERE posted = 0 ORDER BY created_at ASC LIMIT 1"
+    )
+    return rows[0] if rows else None
+
+
+def d1_mark_posted(video_id):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    d1_query(
+        "UPDATE videos SET posted = 1, posted_at = ? WHERE id = ?",
+        [now, video_id],
+    )
+
+
+def d1_stats():
+    rows = d1_query(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN posted=1 THEN 1 ELSE 0 END) AS done, "
+        "SUM(CASE WHEN posted=0 THEN 1 ELSE 0 END) AS pending "
+        "FROM videos"
+    )
+    return rows[0] if rows else {"total": 0, "done": 0, "pending": 0}
+
+# =====================================================
+# RENAMER HELPERS (bot ke andar se bhi chalega)
+# =====================================================
+
+def make_slug():
+    chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(random.choices(chars, k=8))
+
+
+def generate_name(ext):
+    now = datetime.now()
+    return (
+        f"[TG - @atoz_links]VID_"
+        f"{now.strftime('%H%M%S%d%m%Y%f')}"
+        f"{ext}"
+    )
+
+
+def load_progress():
+    if os.path.exists(PROGRESS_FILE):
+        try:
+            with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"processed": []}
+
+
+def save_progress(data):
+    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def get_r2_files(prefix):
+    files     = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=R2_BUCKET_NAME, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            files.append({"key": key, "size": obj.get("Size", 0)})
+    return files
+
+# =====================================================
+# BOT STATE
+# =====================================================
+
+bot_state = {
+    "running"        : False,
+    "photo_file_id"  : None,
+    "posted_count"   : 0,
+    "failed_count"   : 0,
+    "last_post_time" : None,
+}
+
+# =====================================================
+# ADMIN CHECK
+# =====================================================
+
+def is_admin(update: Update) -> bool:
+    uid = update.effective_user.id
+    if uid != ADMIN_ID:
+        logger.warning(f"Unauthorized: user_id={uid}")
+        return False
+    return True
+
+# =====================================================
+# BOT HANDLERS
+# =====================================================
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    if bot_state["running"]:
+        await update.message.reply_text("⚡ Bot pehle se chal raha hai!")
+        return
+
+    if not bot_state["photo_file_id"]:
+        await update.message.reply_text(
+            "📸 Posting ke liye pehle ek image bhejo.\n"
+            "Woh image har post mein use hogi."
+        )
+        return
+
+    bot_state["running"] = True
+
+    for job in context.job_queue.get_jobs_by_name("poster"):
+        job.schedule_removal()
+
+    context.job_queue.run_repeating(
+        posting_job,
+        interval=POST_INTERVAL,
+        first=1,
+        name="poster",
+    )
+
+    await update.message.reply_text(
+        f"▶️ Posting shuru!\n"
+        f"Interval: har {POST_INTERVAL}s mein ek post."
+    )
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    if not bot_state["running"]:
+        await update.message.reply_text("⏹ Bot pehle se band hai.")
+        return
+
+    bot_state["running"] = False
+    for job in context.job_queue.get_jobs_by_name("poster"):
+        job.schedule_removal()
+
+    await update.message.reply_text("⏹ Posting band kar di gayi.")
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    try:
+        stats = d1_stats()
+    except Exception as e:
+        await update.message.reply_text(f"D1 error: {e}")
+        return
+
+    image_set = "✅ Set hai" if bot_state["photo_file_id"] else "❌ Set nahi"
+    running   = "▶️ Chal raha hai" if bot_state["running"] else "⏹ Band hai"
+
+    await update.message.reply_text(
+        f"📊 *Status*\n\n"
+        f"Bot       : {running}\n"
+        f"Image     : {image_set}\n"
+        f"Interval  : {POST_INTERVAL}s\n\n"
+        f"Total     : {stats['total']}\n"
+        f"Posted    : {stats['done']}\n"
+        f"Pending   : {stats['pending']}\n\n"
+        f"Session   :\n"
+        f"  ✅ {bot_state['posted_count']} posted\n"
+        f"  ❌ {bot_state['failed_count']} failed\n"
+        f"  🕐 Last: {bot_state['last_post_time'] or 'N/A'}",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    bot_state["photo_file_id"] = None
+    await update.message.reply_text("📸 Naya image bhejo.")
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    await update.message.reply_text(
+        "🤖 *Commands*\n\n"
+        "/start  — Posting shuru karo\n"
+        "/stop   — Posting band karo\n"
+        "/status — Stats dekho\n"
+        "/image  — Naya image set karo\n"
+        "/help   — Yeh message",
+        parse_mode="Markdown",
+    )
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+
+    bot_state["photo_file_id"] = update.message.photo[-1].file_id
+
+    msg = "✅ Image save ho gayi!\n\nAb /start se posting shuru karo."
+    if bot_state["running"]:
+        msg = "✅ Image update ho gayi! Agli post se naya image use hoga."
+
+    await update.message.reply_text(msg)
+
+
+async def posting_job(context: ContextTypes.DEFAULT_TYPE):
+    if not bot_state["running"] or not bot_state["photo_file_id"]:
+        return
+
+    try:
+        video = d1_get_next_unposted()
+    except Exception as e:
+        logger.error(f"D1 fetch error: {e}")
+        return
+
+    if not video:
+        bot_state["running"] = False
+        for job in context.job_queue.get_jobs_by_name("poster"):
+            job.schedule_removal()
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text="✅ Saare videos post ho gaye! Bot band ho gaya.",
+        )
+        return
+
+    url = f"{POST_URL}/{video['slug']}"
+
+    try:
+        await context.bot.send_photo(
+            chat_id=CHANNEL_ID,
+            photo=bot_state["photo_file_id"],
+            caption=url,
+        )
+        d1_mark_posted(video["id"])
+        bot_state["posted_count"]  += 1
+        bot_state["last_post_time"] = datetime.now().strftime("%H:%M:%S")
+        logger.info(f"Posted: {url}")
+    except Exception as e:
+        bot_state["failed_count"] += 1
+        logger.error(f"Post failed: {e}")
+
+# =====================================================
+# MAIN
+# =====================================================
+
+def main():
+    d1_ensure_columns()
+
+    logger.info("=" * 50)
+    logger.info("  Telegram Bot Starting")
+    logger.info("=" * 50)
+    logger.info(f"  Channel  : {CHANNEL_ID}")
+    logger.info(f"  POST_URL : {POST_URL}")
+    logger.info(f"  Interval : {POST_INTERVAL}s")
+    logger.info(f"  Admin ID : {ADMIN_ID}")
+    logger.info("=" * 50)
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start",  cmd_start))
+    app.add_handler(CommandHandler("stop",   cmd_stop))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("image",  cmd_image))
+    app.add_handler(CommandHandler("help",   cmd_help))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+
+    logger.info("Bot online hai. Telegram pe /start bhejo.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
