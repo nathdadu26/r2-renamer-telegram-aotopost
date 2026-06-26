@@ -70,7 +70,7 @@ CHANNEL_ID     = require_env("TELEGRAM_CHANNEL_ID")
 POST_URL       = require_env("POST_URL").rstrip("/")
 ADMIN_ID       = int(require_env("ADMIN_TELEGRAM_ID"))
 
-TARGET_FOLDER  = optional_env("TARGET_FOLDER", "Renamed/")
+TARGET_FOLDER  = optional_env("TARGET_FOLDER", "new-videos/")
 PROGRESS_FILE  = optional_env("PROGRESS_FILE", "progress.json")
 POST_INTERVAL  = int(optional_env("POST_INTERVAL_SECONDS", "60"))
 
@@ -225,7 +225,7 @@ def make_slug():
 def generate_name(ext):
     now = datetime.now()
     return (
-        f"[TG - @atoz_links]VID_"
+        f"[@atoz_links]VID_"
         f"{now.strftime('%H%M%S%d%m%Y%f')}"
         f"{ext}"
     )
